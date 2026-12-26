@@ -36,6 +36,7 @@ struct Variable {
   std::vector<int> equations;  // the equations it is in, ascending
   Value value = Value::Free;
   bool flag = false;           // a scratch mark of import_modified()
+  int orig_id = -1;            // persistent ID across pack() for conflict activity
 
   Variable() = default;
   explicit Variable(int n): foes(n) {}
@@ -70,6 +71,8 @@ public:
   std::vector<Equation> equs;
   std::vector<std::string> ones;  // the names of the true variables pack() has removed
   FILE* trace = nullptr;          // where each deduction is reported, if anywhere
+  bool quiet = false;             // suppress pack() stdout during trial probes
+  std::vector<int> last_conflict; // orig_ids of variables in the last failing equation
 
   // input and output (sat01_io.cpp)
   void load_bin(const char* file_name);
@@ -97,19 +100,37 @@ public:
 private:
   void add_to_equation(int v, int e);
 
-  void remove_variable(int v);
-  bool twins(int v, int u) const;
   void merge_twin(int v, int u);
 
-  Status eliminate(std::deque<int>& queue, std::deque<int>& modified);
-  Status eliminate_one(int v, std::deque<int>& queue, std::deque<int>& modified);
-  Cover find_covering_vars(int e, int& single, std::deque<int>& coverings);
-  Status cover(int e, std::deque<int>& queue, std::deque<int>& modified);
-  Status cover_modified(std::deque<int>& queue, std::deque<int>& modified);
-  void import_modified(std::deque<int>& modified, Tests& tests);
-  Status propagate(Tests& tests);
-  Status eliminate_assigned();
-  Tests initial_tests();
+  Status eliminate(std::deque<int>& queue, std::deque<int>& modified,
+                   bool_vector* free_mask = nullptr);
+  Status eliminate_one(int v, std::deque<int>& queue, std::deque<int>& modified,
+                       bool_vector* free_mask = nullptr);
+  Cover find_covering_vars(int e, const bool_vector::word* active_free,
+                           int n_words, int& single, std::vector<int>& coverings,
+                           std::vector<const bool_vector::word*>& free_foes);
+  Status cover(int e, std::deque<int>& queue, std::deque<int>& modified,
+               bool_vector& free_mask, std::vector<int>& coverings,
+               std::vector<const bool_vector::word*>& free_foes);
+  Status cover_modified(std::deque<int>& queue, std::deque<int>& modified,
+                        bool_vector& free_mask, std::vector<int>& coverings,
+                        std::vector<const bool_vector::word*>& free_foes);
+  struct FastTests;
+  void import_modified(std::deque<int>& modified, FastTests& tests,
+                       const bool_vector& free_mask);
+  Status propagate(FastTests& tests, bool_vector& free_mask);
+  Status eliminate_assigned(bool_vector& free_mask);
+  void init_tests(FastTests& tests);
+};
+
+// branching heuristics for solve()
+enum class BranchMode {
+  Balanced,  // default: min-size equation maximizing sum log(1 + foe-weight), then max (deg, foe-weight)
+  Degree,    // legacy v4.1: max |eq(v)|, min foe-weight
+  Mrv,       // min-size equation, max |eq(v)|, min foe-weight
+  MrvFail,   // min-size equation, max |eq(v)|, max foe-weight
+  Wdeg,      // dom/wdeg conflict-weighted equation selection
+  Probe      // 1-step full-assign lookahead / failed-literal probing on smallest equations
 };
 
 // solve() searches for a solution, guessing a variable true and backtracking
@@ -118,7 +139,7 @@ private:
 // guess, before the guess, as guess<k>_depth<d>.sat01 in the binary format
 // (k counting the guesses from 1, d the number of guesses it rests on).
 bool solve(Sat01& sat01, int& depth, int& max_depth, int& n_guess,
-           const char* dump_dir);
+           const char* dump_dir, BranchMode mode = BranchMode::Balanced);
 
 // sorted vectors of indices
 inline void insert_sorted(std::vector<int>& a, int x) {

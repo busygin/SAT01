@@ -8,107 +8,157 @@
 *****************************************************************************/
 
 #include <bit>
+#include <cstdint>
+#include <unordered_map>
 
 #include "sat01.h"
 
 using namespace std;
 
-// remove_variable() takes an assigned variable v out of the foes of the free
-// variables, shifting the entries above v down, and out of its equations
-void Sat01::remove_variable(int v) {
-  for(Variable& other : vars)
-    if(other.value==Value::Free) other.foes.erase(v);
-  for(int e : vars[v].equations) erase_sorted(equs[e].vars,v);
-}
-
-// twins() tells whether u < v are twins: free variables that do not
-// contradict each other and have the same foes among the variables that stay,
-// i.e. those above v, which are free by now, and the free ones below it.  The
-// variables above v that are gone have already been removed from the foes.
-// Twins take the same value in every solution: all the other variables of
-// the equations of either are foes of both.
-bool Sat01::twins(int v, int u) const {
-  const bool_vector& a = vars[v].foes;
-  const bool_vector& b = vars[u].foes;
-  for(int w=0;w<a.n_words();++w)
-    for(bool_vector::word d=a.words()[w]^b.words()[w];d;d&=d-1) {
-      int p = w*bool_vector::word_bits+countr_zero(d);
-      if(p>=v || vars[p].value==Value::Free) return false;
-    }
-  return true;
+static inline uint64_t mix64(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
 }
 
 // merge_twin() merges the twin u into v: v takes the place of u in its
-// equations and adds its name, and u, now false, goes when pack() reaches it
+// equations and adds its name, and u becomes false
 void Sat01::merge_twin(int v, int u) {
   Variable& var = vars[v];
   Variable& twin = vars[u];
   var.name += '\n';
   var.name += twin.name;
   twin.value = Value::False;
-  for(int t=(int)twin.equations.size()-1;t>=0;--t) {
+  for(int t = (int)twin.equations.size() - 1; t >= 0; --t) {
     int e = twin.equations[t];
-    erase_sorted(equs[e].vars,u);
-    insert_sorted(equs[e].vars,v);
-    insert_sorted(var.equations,e);
+    erase_sorted(equs[e].vars, u);
+    insert_sorted(equs[e].vars, v);
+    insert_sorted(var.equations, e);
   }
   twin.equations.clear();
 }
 
 void Sat01::pack() {
-  // the variables from the last to the first: an assigned one is removed (a
-  // true one leaving its name to ones), a free one merges its twins below it
-  vector<int> kept;  // the free variables, descending
-  kept.reserve(n_unassigned);
-  for(int v=(int)vars.size()-1;v>=0;--v) {
-    switch(vars[v].value) {
-      case Value::True:
-        ones.push_back(vars[v].name);
-        remove_variable(v);
-        break;
-      case Value::Free:
-        for(int u=0;u<v;++u)
-          if(vars[u].value==Value::Free && twins(v,u)) merge_twin(v,u);
-        kept.push_back(v);
-        break;
-      default:
-        remove_variable(v);
+  int n_old = (int)vars.size();
+  // Collect true variable names (descending, matching original order) and
+  // build a bitmask of currently free variables.
+  bool_vector free_mask(n_old);
+  for(int v = n_old - 1; v >= 0; --v) {
+    if(vars[v].value == Value::True) ones.push_back(vars[v].name);
+    else if(vars[v].value == Value::Free) free_mask.put(v);
+  }
+
+  // Twin detection in O(n^2 / 64): two free variables u < v are twins iff
+  // their foes agree on all free variables (which automatically implies they
+  // do not contradict each other, since neither contradicts itself).  Hash the
+  // masked foe words so only hash-matching pairs are compared word-by-word.
+  int n_words = free_mask.n_words();
+  const bool_vector::word* fm = free_mask.words();
+  unordered_map<uint64_t, vector<int>> buckets;
+  buckets.reserve(n_unassigned * 2 + 16);
+  for(int v = n_old - 1; v >= 0; --v) {
+    if(vars[v].value != Value::Free) continue;
+    const bool_vector::word* fw = vars[v].foes.words();
+    uint64_t h = 0;
+    for(int w = 0; w < n_words; ++w)
+      h = mix64(h ^ (fw[w] & fm[w]));
+    buckets[h].push_back(v);  // descending order in each bucket
+  }
+
+  for(auto& kv : buckets) {
+    vector<int>& b = kv.second;
+    if(b.size() < 2) continue;
+    // b is descending; for each surviving v (highest first), merge twins u < v
+    // in ascending order of u (matching original name concatenation order).
+    for(size_t i = 0; i < b.size(); ++i) {
+      int v = b[i];
+      if(vars[v].value != Value::Free) continue;
+      const bool_vector::word* av = vars[v].foes.words();
+      for(size_t j = b.size(); j-- > i + 1; ) {
+        int u = b[j];
+        if(vars[u].value != Value::Free) continue;
+        const bool_vector::word* bu = vars[u].foes.words();
+        bool same = true;
+        for(int w = 0; w < n_words; ++w) {
+          if(((av[w] ^ bu[w]) & fm[w]) != 0) { same = false; break; }
+        }
+        if(same) merge_twin(v, u);
+      }
     }
   }
-  n_unassigned = (int)kept.size();
 
-  // an equation equal to a later one goes
-  for(int e1=1;e1<(int)equs.size();++e1) {
-    if(!equs[e1].unassigned) continue;
-    for(int e2=0;e2<e1;++e2)
-      if(equs[e2].unassigned && equs[e1].vars==equs[e2].vars) {
-        for(int v : equs[e1].vars) erase_sorted(vars[v].equations,e2);
-        equs[e2].unassigned = 0;
-      }
+  // Surviving free variables in ascending order -> dense indices 0..k-1
+  vector<int> kept;
+  kept.reserve(n_unassigned);
+  vector<int> new_var(n_old, -1);
+  for(int v = 0; v < n_old; ++v) {
+    if(vars[v].value == Value::Free) {
+      new_var[v] = (int)kept.size();
+      kept.push_back(v);
+    }
   }
+  int k = (int)kept.size();
+  n_unassigned = k;
 
-  // the variables kept move down to 0, 1, ..., in their order
-  reverse(kept.begin(),kept.end());
-  vector<int> new_var(vars.size(),-1);
-  for(int t=0;t<(int)kept.size();++t) {
-    new_var[kept[t]] = t;
-    if(kept[t]!=t) vars[t] = std::move(vars[kept[t]]);
+  // Single-pass compaction of foes bitsets: O(n^2 / 64) instead of O(n^3 / 64)
+  vector<Variable> new_vars;
+  new_vars.reserve(k);
+  for(int t = 0; t < k; ++t) {
+    Variable& old_v = vars[kept[t]];
+    Variable nv(k);
+    nv.name = std::move(old_v.name);
+    nv.equations = std::move(old_v.equations);
+    nv.value = Value::Free;
+    nv.orig_id = old_v.orig_id;
+    for(int u : old_v.foes.ones()) {
+      int nu = new_var[u];
+      if(nu >= 0) nv.foes.put(nu);
+    }
+    new_vars.push_back(std::move(nv));
   }
-  vars.resize(kept.size());
+  vars = std::move(new_vars);
 
-  // so do the equations left, which are those with variables unassigned
-  vector<int> new_equ(equs.size(),-1);
-  int m = 0;
-  for(int e=0;e<(int)equs.size();++e) {
+  // Remap surviving equations in place (keeping sorted order since new_var is
+  // strictly monotone on kept) and deduplicate via hashing in O(m).
+  int m_old = (int)equs.size();
+  unordered_map<uint64_t, vector<int>> eq_buckets;
+  eq_buckets.reserve(m_old * 2 + 16);
+  for(int e = 0; e < m_old; ++e) {
     if(!equs[e].unassigned) continue;
-    if(m<e) equs[m] = std::move(equs[e]);
-    for(int& v : equs[m].vars) v = new_var[v];
-    new_equ[e] = m;
+    vector<int>& ev = equs[e].vars;
+    size_t dst = 0;
+    uint64_t h = 0;
+    for(size_t i = 0; i < ev.size(); ++i) {
+      int nv = new_var[ev[i]];
+      if(nv >= 0) {
+        ev[dst++] = nv;
+        h = mix64(h ^ (uint64_t)nv);
+      }
+    }
+    ev.resize(dst);
+    equs[e].unassigned = (int)dst;
+    vector<int>& eb = eq_buckets[h];
+    // Drop earlier identical equations (matching original semantics)
+    for(int prev : eb) {
+      if(equs[prev].unassigned && equs[prev].vars == ev) {
+        equs[prev].unassigned = 0;
+      }
+    }
+    eb.push_back(e);
+  }
+
+  // Compact surviving equations and rebuild each variable's equation list
+  int m = 0;
+  for(int e = 0; e < m_old; ++e) {
+    if(!equs[e].unassigned) continue;
+    if(m < e) equs[m] = std::move(equs[e]);
     ++m;
   }
   equs.resize(m);
-  for(Variable& var : vars)
-    for(int& e : var.equations) e = new_equ[e];
+  for(Variable& var : vars) var.equations.clear();
+  for(int e = 0; e < m; ++e)
+    for(int v : equs[e].vars) vars[v].equations.push_back(e);
 
-  printf("%d variables, %d equations remain\n",n_unassigned,m);
+  if(!quiet) printf("%d variables, %d equations remain\n", n_unassigned, m);
 }

@@ -33,6 +33,7 @@ int main(int argc,char** argv){
   const char* dump_dir=nullptr;
   const char* log_name=nullptr;
   bool text=false;
+  BranchMode branch_mode = BranchMode::Balanced;
 
   for(int a=1;a<argc;++a){
     const char* p=argv[a];
@@ -47,6 +48,17 @@ int main(int argc,char** argv){
             break;
           case 'l':
             log_name=p+2;
+            break;
+          case 'b': {
+            const char* m = p+2;
+            if(!strcmp(m,"bal")) branch_mode = BranchMode::Balanced;
+            else if(!strcmp(m,"deg") || !strcmp(m,"v41")) branch_mode = BranchMode::Degree;
+            else if(!strcmp(m,"mrv")) branch_mode = BranchMode::Mrv;
+            else if(!strcmp(m,"mrvf")) branch_mode = BranchMode::MrvFail;
+            else if(!strcmp(m,"wdeg")) branch_mode = BranchMode::Wdeg;
+            else if(!strcmp(m,"probe")) branch_mode = BranchMode::Probe;
+            else { printf("Unknown branching mode: %s\n", m); return 1; }
+          }
         }
         break;
       case '+':
@@ -62,13 +74,14 @@ int main(int argc,char** argv){
 
   if(!name){
     puts(
-      "Syntax: sat01 [+/-t] [-d<dir>] [-l<log_file>] <sat01_file>\n"
+      "Syntax: sat01 [+/-t] [-d<dir>] [-l<log_file>] [-b<mode>] <sat01_file>\n"
       "Flags:\n"
       "+t: input file is text\n"
       "-t: input file is binary (default)\n"
       "-d<dir>: save the instance at every guess to directory <dir>, as\n"
       "         guess<k>_depth<d>.sat01 (binary), for analysis\n"
       "-l<log_file>: log every deduction of propagation to <log_file>\n"
+      "-b<mode>: branching heuristic (bal [default], deg, mrv, mrvf, wdeg, probe)\n"
       "sat01_file: SAT01 instance file either text or converted from an NP problem\n"
     );
     return 0;
@@ -119,7 +132,7 @@ int main(int argc,char** argv){
     }
   }else{
     int depth, max_depth, n_guess;
-    bool flag=solve(sat01,depth,max_depth,n_guess,dump_dir);
+    bool flag=solve(sat01,depth,max_depth,n_guess,dump_dir,branch_mode);
     time(&time2);
     if(flag){
       printf("A solution has been found at Depth=%d\n",depth);

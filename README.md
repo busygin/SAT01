@@ -49,7 +49,8 @@ minimal equations).
     factor_out2sol <out_file>      the factors from a solution of factor2sat01's instance
     sat012clique [-w] [-p] <file>  the instance as a clique problem (see its usage)
     sat01qms [-s] [-m] <file>      QUALEX-MS on the propagated instance, without search
-    sat01theta [-l] [-t] <file>    matrix-free Lovasz theta / Schrijver theta' refuter
+    sat01theta [-l] [-t] [--jam] <file>  matrix-free Lovasz theta / Schrijver theta' refuter
+    prime_scan range|sample|list ...     in-memory prime factoring propagation scanner
 
 `sat01qms` runs the full propagation and then QUALEX-MS on the clique problem
 left, on the equation wrapper or (`-s`) the standard clique wrapper, with its
@@ -59,9 +60,17 @@ with `make sat01qms` and needs a LAPACK and a CBLAS (OpenBLAS by default).
 `sat01theta` (`make sat01theta`, same LAPACK/CBLAS dependency) runs over-relaxed
 matrix-free ADMM on the top eigenspace L_A of H_A to test theta' < m (or
 theta < m with `-t`), certifying refutations via Cholesky factorization of
-u*I - (H_A - t*R) with u < m; `-l` uses light preprocessing, and `-s [-d D]
-[-g]` runs backtracking search with theta'-pruning up to depth D and optional
-marginal-guided branching.
+u*I - (H_A - t*R) with u < m; `-l` uses light preprocessing, `--jam` (or
+`--gamma G --eps E`) adds a -gamma log det(Y + eps I) barrier to estimate the
+smallest-jam dimension dim R* and complementary dual rank W = B^T U B, `--dump
+PREFIX` exports B, Y, W, foes, active Schrijver edges, variable names, and
+equations to `PREFIX.{bin,meta}`, and `-s [-d D] [-g]` runs backtracking search
+with theta'-pruning up to depth D and optional marginal-guided branching.
+
+`prime_scan` (`make prime_scan`, C++20 + pthread only, no BLAS) builds factoring
+instances in memory and runs light and full SAT01 propagation across primes in
+parallel (`range <lo> <hi>`, `sample <bits> <count>`, or `list <p1> ...`), with
+optional `--dim` for exact dim L_A.
 
 `factor.sh <number>` factors a number with these.
 
@@ -78,4 +87,5 @@ marginal-guided branching.
 - `standalone/`: self-contained `bool_vector.{h,cc}` fallback for builds
   without `qualex-ms`
 - `theta_refute.h`, `theta_refute.cpp`, `sat01theta.cpp`: matrix-free ADMM
-  Lovasz theta / Schrijver theta' refuter
+  Lovasz theta / Schrijver theta' refuter and `--jam` subspace analyzer
+- `prime_scan.cpp`: multi-threaded in-memory prime propagation scanner

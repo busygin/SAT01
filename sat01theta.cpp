@@ -1,6 +1,6 @@
 /*****************************************************************************
-!!  sat01theta: matrix-free Lovasz theta / Schrijver theta' refuter for     !!
-!!  SAT01 instances, plus optional theta'-pruned backtracking search.       !!
+!!  sat01theta: matrix-free Lovasz theta / Schrijver theta' refuter,        !!
+!!  optimal-jam analyzer (--jam), and optional theta'-pruned search.        !!
 *****************************************************************************/
 
 #include <math.h>
@@ -22,7 +22,7 @@ static double sec_since(chrono::steady_clock::time_point t0) {
   return chrono::duration<double>(chrono::steady_clock::now() - t0).count();
 }
 
-// Same branching heuristic as search.cpp, with optional theta'-marginal guidance
+// Legacy degree branching, with optional theta'-marginal guidance
 static int guess_weight(const Sat01& sat01, int v) {
   int weight = 0;
   for(int k : sat01.vars[v].foes.ones()) weight -= (int)sat01.vars[k].equations.size();
@@ -31,7 +31,7 @@ static int guess_weight(const Sat01& sat01, int v) {
 
 static int choose_guess(const Sat01& sat01, const vector<double>* marginals, bool guide) {
   if(guide && marginals && marginals->size() == sat01.vars.size()) {
-    // Pick variable with largest marginal p_i = X_ii / w_i (tie-break by degree)
+    // Pick variable with largest marginal p_i = m * X_ii / w_i (tie-break by degree)
     int best = 0;
     for(int v = 1; v < (int)sat01.vars.size(); ++v) {
       if((*marginals)[v] > (*marginals)[best] + 1e-9 ||
@@ -122,6 +122,16 @@ int main(int argc, char** argv) {
     else if(!strcmp(argv[a], "-v")) opts.verbose = true;
     else if(!strcmp(argv[a], "-s")) do_search = true;
     else if(!strcmp(argv[a], "-g")) guide = true;
+    else if(!strcmp(argv[a], "--jam")) {
+      opts.logdet_gamma = 1e-10;
+      opts.logdet_eps = 1e-7;
+      opts.pres_tol = 1e-8;
+      if(opts.max_iter == 2000) opts.max_iter = 6000;
+    }
+    else if(!strcmp(argv[a], "--gamma") && a + 1 < argc) opts.logdet_gamma = atof(argv[++a]);
+    else if(!strcmp(argv[a], "--eps") && a + 1 < argc) opts.logdet_eps = atof(argv[++a]);
+    else if(!strcmp(argv[a], "--ptol") && a + 1 < argc) opts.pres_tol = atof(argv[++a]);
+    else if(!strcmp(argv[a], "--dump") && a + 1 < argc) opts.dump_prefix = argv[++a];
     else if(!strcmp(argv[a], "-i") && a + 1 < argc) opts.max_iter = atoi(argv[++a]);
     else if(!strcmp(argv[a], "-a") && a + 1 < argc) opts.alpha = atof(argv[++a]);
     else if(!strcmp(argv[a], "-p") && a + 1 < argc) opts.polish_iter = atoi(argv[++a]);
@@ -131,14 +141,17 @@ int main(int argc, char** argv) {
   }
   if(!name) {
     puts("Syntax: sat01theta [-l] [-t] [-i MAXIT] [-a ALPHA] [-p POLISH] [-v]\n"
+         "                   [--jam | --gamma G --eps E] [--ptol TOL] [--dump PREFIX]\n"
          "                   [-s [-d PRUNE_DEPTH] [-g]] <sat01_file>\n"
-         "  -l  light preprocessing (default: full propagation)\n"
-         "  -t  Lovasz theta (default: Schrijver theta', X >= 0 on edges)\n"
-         "  -i  max ADMM iterations (default 2000)\n"
-         "  -a  ADMM over-relaxation alpha (default 1.85)\n"
-         "  -p  polish iterations after first lmin_U > 0 (default 50)\n"
-         "  -s  run backtracking search with theta/theta' pruning up to depth -d\n"
-         "  -g  guide search branching by primal theta/theta' marginals X_ii/w_i");
+         "  -l        light preprocessing (default: full propagation)\n"
+         "  -t        Lovasz theta (default: Schrijver theta', X >= 0 on edges)\n"
+         "  -i        max ADMM iterations (default 2000; 6000 with --jam)\n"
+         "  -a        ADMM over-relaxation alpha (default 1.85)\n"
+         "  -p        polish iterations after first lmin_U > 0 (default 50)\n"
+         "  --jam     log-det barrier mode (gamma=1e-10, eps=1e-7) for dim R* and W\n"
+         "  --dump    export B, Y, W, foes, active edges and names to PREFIX.{bin,meta}\n"
+         "  -s        run backtracking search with theta/theta' pruning up to depth -d\n"
+         "  -g        guide search branching by primal theta/theta' marginals");
     return 1;
   }
 
@@ -180,13 +193,21 @@ int main(int argc, char** argv) {
   RefuteResult r = theta_refute(sat01, opts);
   const char* st = r.status == RefuteStatus::Refuted ? "REFUTED" :
                    (r.status == RefuteStatus::Feasible ? "FEASIBLE" : "MAXIT");
-  // Count dead variables (marginal < 1e-4) when not refuted
   int dead = 0;
   for(double p : r.marginals) if(p < 1e-4) ++dead;
-  printf("RESULT %s prep=%s mode=%s n=%d m=%d d=%d status=%s it=%d rank=%d "
-         "dead=%d pres=%.2e lmin=%.2e lmax=%.9f gap=%.3e setup=%.3fs admm=%.3fs prop=%.3fs\n",
-         name, prep, mode, r.n, r.m, r.d, st, r.iters, r.rank, dead,
-         r.pres, r.lmin_U, r.cert_lmax, (double)r.m - r.cert_lmax,
-         r.setup_sec, r.admm_sec, prop_sec);
+  if(opts.logdet_gamma > 0.0) {
+    printf("RESULT %s prep=%s mode=%s n=%d m=%d d=%d status=%s it=%d rank=%d "
+           "r_pos=%d w_hi=%d dead=%d pres=%.2e dres=%.2e lmin=%.2e lmax=%.9f "
+           "gap=%.3e setup=%.3fs admm=%.3fs prop=%.3fs\n",
+           name, prep, mode, r.n, r.m, r.d, st, r.iters, r.rank,
+           r.rank_pos, r.dual_rank, dead, r.pres, r.dres, r.lmin_U,
+           r.cert_lmax, (double)r.m - r.cert_lmax, r.setup_sec, r.admm_sec, prop_sec);
+  } else {
+    printf("RESULT %s prep=%s mode=%s n=%d m=%d d=%d status=%s it=%d rank=%d "
+           "dead=%d pres=%.2e lmin=%.2e lmax=%.9f gap=%.3e setup=%.3fs admm=%.3fs prop=%.3fs\n",
+           name, prep, mode, r.n, r.m, r.d, st, r.iters, r.rank, dead,
+           r.pres, r.lmin_U, r.cert_lmax, (double)r.m - r.cert_lmax,
+           r.setup_sec, r.admm_sec, prop_sec);
+  }
   return 0;
 }

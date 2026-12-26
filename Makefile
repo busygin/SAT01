@@ -81,6 +81,9 @@ endif
 sat01theta: $(BUILD)/sat01theta.o $(BUILD)/theta_refute.o $(SOLVER) $(CORE_LIB)
 	$(CXX) $(LINKFLAGS) -o $@ $^ $(BLAS_LIBS)
 
+prime_scan: $(BUILD)/prime_scan.o $(SOLVER) $(CORE_LIB)
+	$(CXX) $(LINKFLAGS) -pthread -o $@ $^
+
 $(BUILD)/%.o: %.cpp $(wildcard *.h) $(BV_HDR) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -99,6 +102,6 @@ $(BUILD):
 	mkdir -p $@
 
 clean:
-	rm -rf build build-standalone $(EXECUTABLES) sat01qms sat01theta
+	rm -rf build build-standalone $(EXECUTABLES) sat01qms sat01theta prime_scan
 
 .PHONY: all clean

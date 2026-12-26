@@ -1,6 +1,6 @@
 /*****************************************************************************
 !!  theta_refute: matrix-free O(n^2 d) Lovasz theta / Schrijver theta'      !!
-!!  dual refuter for propagated SAT01 instances.                            !!
+!!  dual refuter and optimal-jam analyzer for propagated SAT01 instances.   !!
 *****************************************************************************/
 
 // Theory:
@@ -21,6 +21,13 @@
 //   Whenever the dual variable U in K satisfies B^T U B > 0, Cholesky
 //   factorization (dpotrf) of u*I - (H_A - t U/||U||_F) certifies
 //   lambda_max(H_A - t U/||U||_F) < u < m rigorously.
+//
+//   When theta = m (or theta' = m), replacing the unit-simplex eigenvalue
+//   projection with the closed-form prox operator of -gamma * log det(Y + eps I)
+//   on S_d drives Y to the analytic center of the optimal face F at the same
+//   O(n^2 d) cost per step: the strictly positive eigenvalues of Y recover the
+//   smallest jam R* = B range(Y*), while (eps / gamma) B^T U B has eigenvalues
+//   >= 1 on (R*)^perp and O(eps * dim R*) on R*.
 
 #include "theta_refute.h"
 
@@ -31,6 +38,7 @@
 #include <string.h>
 #include <algorithm>
 #include <chrono>
+#include <string>
 #include <vector>
 #include <cblas.h>
 
@@ -86,7 +94,6 @@ struct EigWorkspace {
     prepare(dim);
     char jobz = need_vecs ? 'V' : 'N', uplo = 'L';
     int lwork = (int)work.size(), liwork = (int)iwork.size(), info = 0;
-    // Save a copy only if we need fallback
     copy.assign(a, a + (size_t)dim * dim);
     dsyevd_(&jobz, &uplo, &dim, a, &dim, w,
             work.data(), &lwork, iwork.data(), &liwork, &info, 1, 1);
@@ -203,6 +210,154 @@ static int project_simplex_asc(int d, const double* w, double* p) {
   return r;
 }
 
+// Proximal operator of -gamma * sum log(p_i + eps) + iota_{p >= 0, sum p = 1}
+// on ascending eigenvalues w[0..d-1].  Solves sum_i p_i(nu) = 1 by safeguarded
+// Newton-bisection in O(d) time, using cancellation-free quadratics for a < 0.
+static int prox_logdet_simplex_asc(int d, const double* w, double* p,
+                                   double gamma, double eps) {
+  if(gamma <= 0.0) return project_simplex_asc(d, w, p);
+  double ratio = gamma / eps;
+  double hi = w[d - 1] + ratio;  // S(hi) = 0
+  double lo = w[d - 1] - 1.0;    // S(lo) > 1
+  double nu = 0.5 * (lo + hi);
+
+  auto eval_sd = [&](double x, double& S, double& dS) {
+    S = 0.0;
+    dS = 0.0;
+    double cut = x - ratio;
+    for(int i = d - 1; i >= 0; --i) {
+      if(w[i] <= cut) break;
+      double a = w[i] + eps - x;
+      double rad = sqrt(a * a + 4.0 * gamma);
+      double q = (a >= 0.0) ? 0.5 * (a + rad) : (2.0 * gamma) / (rad - a);
+      double pi = q - eps;
+      if(pi > 0.0) {
+        S += pi;
+        dS -= q / rad;
+      }
+    }
+  };
+
+  for(int it = 0; it < 60; ++it) {
+    double S = 0.0, dS = 0.0;
+    eval_sd(nu, S, dS);
+    double f = S - 1.0;
+    if(fabs(f) < 1e-13) break;
+    if(f > 0.0) lo = nu;
+    else hi = nu;
+    double nxt = (dS < -1e-15) ? nu - f / dS : 0.5 * (lo + hi);
+    if(nxt <= lo || nxt >= hi) nxt = 0.5 * (lo + hi);
+    nu = nxt;
+    if(hi - lo < 1e-14 * (1.0 + fabs(nu))) break;
+  }
+
+  int r = 0;
+  double cut = nu - ratio;
+  for(int i = 0; i < d; ++i) {
+    if(w[i] <= cut) { p[i] = 0.0; continue; }
+    double a = w[i] + eps - nu;
+    double rad = sqrt(a * a + 4.0 * gamma);
+    double q = (a >= 0.0) ? 0.5 * (a + rad) : (2.0 * gamma) / (rad - a);
+    double pi = q - eps;
+    if(pi > 0.0) { p[i] = pi; ++r; }
+    else p[i] = 0.0;
+  }
+  return r;
+}
+
+static void export_subspaces(const string& prefix, const Sat01& sat01,
+                             int n, int m, int d, double gamma, double eps,
+                             const vector<double>& w, const vector<double>& B,
+                             const vector<double>& S, const vector<double>& U,
+                             const vector<uint8_t>& mask,
+                             vector<double>& tmp_nd) {
+  vector<double> Ymat((size_t)d * d, 0.0), Wmat((size_t)d * d, 0.0);
+  cblas_dsymm(CblasColMajor, CblasLeft, CblasLower, n, d,
+              1.0, S.data(), n, B.data(), n, 0.0, tmp_nd.data(), n);
+  cblas_dgemm(CblasColMajor, CblasTrans, CblasNoTrans, d, d, n,
+              1.0, B.data(), n, tmp_nd.data(), n, 0.0, Ymat.data(), d);
+  for(int j = 0; j < d; ++j)
+    for(int i = j + 1; i < d; ++i) {
+      double v = 0.5 * (Ymat[(size_t)j * d + i] + Ymat[(size_t)i * d + j]);
+      Ymat[(size_t)j * d + i] = Ymat[(size_t)i * d + j] = v;
+    }
+
+  cblas_dsymm(CblasColMajor, CblasLeft, CblasLower, n, d,
+              1.0, U.data(), n, B.data(), n, 0.0, tmp_nd.data(), n);
+  cblas_dgemm(CblasColMajor, CblasTrans, CblasNoTrans, d, d, n,
+              1.0, B.data(), n, tmp_nd.data(), n, 0.0, Wmat.data(), d);
+  for(int j = 0; j < d; ++j)
+    for(int i = j + 1; i < d; ++i) {
+      double v = 0.5 * (Wmat[(size_t)j * d + i] + Wmat[(size_t)i * d + j]);
+      Wmat[(size_t)j * d + i] = Wmat[(size_t)i * d + j] = v;
+    }
+
+  string binp = prefix + ".bin";
+  FILE* bf = fopen(binp.c_str(), "wb");
+  if(bf) {
+    int hdr[3] = {n, m, d};
+    double pars[2] = {gamma, eps};
+    fwrite(hdr, sizeof(int), 3, bf);
+    fwrite(pars, sizeof(double), 2, bf);
+    fwrite(w.data(), sizeof(double), n, bf);
+    fwrite(B.data(), sizeof(double), (size_t)n * d, bf);
+    fwrite(Ymat.data(), sizeof(double), (size_t)d * d, bf);
+    fwrite(Wmat.data(), sizeof(double), (size_t)d * d, bf);
+    vector<double> sdiag(n);
+    for(int i = 0; i < n; ++i) sdiag[i] = S[(size_t)i * n + i];
+    fwrite(sdiag.data(), sizeof(double), n, bf);
+
+    // Active Schrijver edge multipliers (U_ij < -1e-12 on compatible pairs)
+    vector<int> eu, ev;
+    vector<double> eval_u;
+    for(int j = 0; j < n; ++j) {
+      size_t col = (size_t)j * n;
+      for(int i = j + 1; i < n; ++i) {
+        if(mask[col + i] == 2 && U[col + i] < -1e-12) {
+          eu.push_back(j);
+          ev.push_back(i);
+          eval_u.push_back(U[col + i]);
+        }
+      }
+    }
+    int ned = (int)eu.size();
+    fwrite(&ned, sizeof(int), 1, bf);
+    if(ned > 0) {
+      fwrite(eu.data(), sizeof(int), ned, bf);
+      fwrite(ev.data(), sizeof(int), ned, bf);
+      fwrite(eval_u.data(), sizeof(double), ned, bf);
+    }
+
+    // Packed contradiction bitsets (foes)
+    int nw = sat01.vars[0].foes.n_words();
+    fwrite(&nw, sizeof(int), 1, bf);
+    for(int i = 0; i < n; ++i)
+      fwrite(sat01.vars[i].foes.words(), sizeof(bool_vector::word), nw, bf);
+    fclose(bf);
+  }
+
+  string metap = prefix + ".meta";
+  FILE* mf = fopen(metap.c_str(), "w");
+  if(mf) {
+    fprintf(mf, "N %d M %d D %d\n", n, m, d);
+    for(int i = 0; i < n; ++i) {
+      string nm = sat01.vars[i].name;
+      for(char& ch : nm) if(ch == '\n') ch = '|';
+      int deg_foe = 0;
+      const bool_vector::word* fw = sat01.vars[i].foes.words();
+      for(int k = 0; k < sat01.vars[i].foes.n_words(); ++k)
+        deg_foe += __builtin_popcountll(fw[k]);
+      fprintf(mf, "V %d %d %d %s\n", i, (int)sat01.vars[i].equations.size(), deg_foe, nm.c_str());
+    }
+    for(int e = 0; e < m; ++e) {
+      fprintf(mf, "E %d", e);
+      for(int v : sat01.equs[e].vars) fprintf(mf, " %d", v);
+      fprintf(mf, "\n");
+    }
+    fclose(mf);
+  }
+}
+
 RefuteResult theta_refute(const Sat01& sat01, const RefuteOptions& opts) {
   RefuteResult res;
   int n = (int)sat01.vars.size();
@@ -290,7 +445,7 @@ RefuteResult theta_refute(const Sat01& sat01, const RefuteOptions& opts) {
   vector<double> Rhat, chol_buf;
   EigWorkspace eig_d;
 
-  // Initialize Y = I_d / d => S = (1/d) B B^T, X = Pi_B(S), U = 0, M = X
+  // Initialize Y = I_d / d => S = (1/d) B B^T, X = Pi_{K^polar}(S), U = 0, M = X
   cblas_dsyrk(CblasColMajor, CblasLower, CblasNoTrans, n, d,
               1.0 / (double)d, B.data(), n, 0.0, S.data(), n);
   const bool sch = opts.schrijver;
@@ -308,8 +463,11 @@ RefuteResult theta_refute(const Sat01& sat01, const RefuteOptions& opts) {
 
   const double alpha = opts.alpha;
   const double one_m_alpha = 1.0 - alpha;
+  const double gamma = opts.logdet_gamma;
+  const double eps = opts.logdet_eps;
   int polish_left = -1;
   int last_r = d;
+  double unorm = 0.0;
 
   for(int it = 1; it <= opts.max_iter; ++it) {
     // 1. G = B^T M B (d x d, lower triangle symmetrized)
@@ -321,13 +479,12 @@ RefuteResult theta_refute(const Sat01& sat01, const RefuteOptions& opts) {
       for(int i = j + 1; i < d; ++i)
         G[(size_t)j * d + i] = 0.5 * (G[(size_t)j * d + i] + G[(size_t)i * d + j]);
 
-    // 2. Project G onto spectrahedron S_d = {Y >= 0, tr(Y) = 1}
+    // 2. Project G onto spectrahedron S_d (or prox of -gamma * log det(Y + eps I))
     eig_d.solve(d, G.data(), evals.data(), true);
-    int r = project_simplex_asc(d, evals.data(), probs.data());
+    int r = prox_logdet_simplex_asc(d, evals.data(), probs.data(), gamma, eps);
     last_r = r;
 
     // 3. Form S = B Y B^T = (B V_s)(B V_s)^T (lower triangle via dsyrk)
-    // Scale the top r columns of G (which holds eigenvectors) by sqrt(probs)
     double* Vtop = G.data() + (size_t)(d - r) * d;
     for(int k = 0; k < r; ++k) {
       double sp = sqrt(probs[d - r + k]);
@@ -340,18 +497,23 @@ RefuteResult theta_refute(const Sat01& sat01, const RefuteOptions& opts) {
 
     // 4. Over-relaxed ADMM projection onto K^polar / K in a single lower-triangle sweep
     bool do_check = (it % opts.check_every == 0) || (polish_left == 0) || (it == opts.max_iter);
-    double pres2 = 0.0, unorm2 = 0.0;
+    double pres2 = 0.0, dres2 = 0.0, unorm2 = 0.0;
     for(int j = 0; j < n; ++j) {
       size_t col = (size_t)j * n;
-      // Diagonal: mask == 0 => u_new = 0
-      double w_jj = alpha * S[col + j] + one_m_alpha * X[col + j] + U[col + j];
+      double x_old = X[col + j];
+      double w_jj = alpha * S[col + j] + one_m_alpha * x_old + U[col + j];
       X[col + j] = w_jj;
       U[col + j] = 0.0;
       M[col + j] = w_jj;
+      if(do_check) {
+        double dx = w_jj - x_old;
+        dres2 += dx * dx;
+      }
       for(int i = j + 1; i < n; ++i) {
         size_t idx = col + i;
         double s_ij = S[idx];
-        double w_ij = alpha * s_ij + one_m_alpha * X[idx] + U[idx];
+        double x_old_ij = X[idx];
+        double w_ij = alpha * s_ij + one_m_alpha * x_old_ij + U[idx];
         uint8_t mk = mask[idx];
         double u_new = 0.0;
         if(mk == 1) u_new = w_ij;
@@ -361,6 +523,8 @@ RefuteResult theta_refute(const Sat01& sat01, const RefuteOptions& opts) {
         U[idx] = u_new;
         M[idx] = x_new - u_new;
         if(do_check) {
+          double dx = x_new - x_old_ij;
+          dres2 += 2.0 * dx * dx;
           unorm2 += 2.0 * u_new * u_new;
           double p_ij = (mk == 1) ? s_ij : ((mk == 2 && sch && s_ij < 0.0) ? s_ij : 0.0);
           pres2 += 2.0 * p_ij * p_ij;
@@ -373,11 +537,9 @@ RefuteResult theta_refute(const Sat01& sat01, const RefuteOptions& opts) {
     if(do_check) {
       res.iters = it;
       res.pres = sqrt(pres2);
-      double unorm = sqrt(unorm2);
-      if(res.pres < opts.pres_tol) {
-        res.status = RefuteStatus::Feasible;
-        break;
-      }
+      res.dres = sqrt(dres2);
+      unorm = sqrt(unorm2);
+
       double lmin_norm = -1.0;
       if(unorm > 1e-15) {
         cblas_dsymm(CblasColMajor, CblasLeft, CblasLower, n, d,
@@ -391,13 +553,21 @@ RefuteResult theta_refute(const Sat01& sat01, const RefuteOptions& opts) {
         lmin_norm = u_evals[0] / unorm;
       }
       res.lmin_U = lmin_norm;
+
       if(opts.verbose)
-        fprintf(stderr, "  it=%4d rank=%3d pres=%.3e lmin_U=%+.3e\n",
-                it, r, res.pres, lmin_norm);
+        fprintf(stderr, "  it=%4d r_pos=%3d pres=%.3e dres=%.3e lmin_U=%+.3e\n",
+                it, r, res.pres, res.dres, lmin_norm);
+
+      bool feas_stop = (gamma == 0.0)
+                           ? (res.pres < opts.pres_tol)
+                           : (res.pres < opts.pres_tol && res.dres < opts.pres_tol);
+      if(feas_stop) {
+        res.status = RefuteStatus::Feasible;
+        break;
+      }
 
       if(lmin_norm > 1e-8) {
         if(polish_left < 0 && opts.polish_iter > 0 && it + opts.polish_iter <= opts.max_iter) {
-          // Run a short polish window so lmin_U and certified gap grow cleanly
           polish_left = opts.polish_iter;
         } else if(polish_left <= 0) {
           double best_u = md, best_t = 0.0;
@@ -409,21 +579,34 @@ RefuteResult theta_refute(const Sat01& sat01, const RefuteOptions& opts) {
             res.cert_t = best_t;
             break;
           }
-          // Not yet above cert_tol; continue polishing if iterations remain
           polish_left = opts.check_every;
         }
       }
     }
   }
 
-  // Numerical rank of Y (eigenvalues > 1e-5 * max) and variable marginals X_ii / w_i
+  // Numerical rank of Y, strictly positive rank, and scaled dual certificate rank
   int nrank = 0;
   double pmax = last_r > 0 ? probs[d - 1] : 0.0;
   for(int i = d - last_r; i < d; ++i)
     if(probs[i] > 1e-5 * pmax) ++nrank;
   res.rank = nrank;
+  res.rank_pos = last_r;
+  if(gamma > 0.0 && unorm > 1e-15) {
+    int whi = 0;
+    double thr = 0.5 * (gamma / eps);
+    for(int i = 0; i < d; ++i)
+      if(u_evals[i] > thr) ++whi;
+    res.dual_rank = whi;
+  }
+
+  // Estimated variable probabilities p_i = m * X_ii / w_i in [0, 1]
   res.marginals.resize(n);
-  for(int i = 0; i < n; ++i) res.marginals[i] = S[(size_t)i * n + i] / w[i];
+  for(int i = 0; i < n; ++i) res.marginals[i] = md * S[(size_t)i * n + i] / w[i];
+
+  if(!opts.dump_prefix.empty())
+    export_subspaces(opts.dump_prefix, sat01, n, m, d, gamma, eps,
+                     w, B, S, U, mask, tmp_nd);
 
   res.admm_sec = sec_since(t_admm);
   return res;
